@@ -1,7 +1,7 @@
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -55,7 +55,7 @@ class GnosisConnector(SyncConnector):
     def _siwe_login(self) -> str:
         nonce_resp = self._client.get("/api/v1/auth/nonce")
         nonce_resp.raise_for_status()
-        nonce = nonce_resp.json()["nonce"]
+        nonce = nonce_resp.text.strip()
 
         message = (
             f"{SIWE_DOMAIN} wants you to sign in with your Ethereum account:\n"
@@ -65,7 +65,7 @@ class GnosisConnector(SyncConnector):
             f"Version: 1\n"
             f"Chain ID: 100\n"
             f"Nonce: {nonce}\n"
-            f"Issued At: {datetime.utcnow().isoformat()}Z"
+            f"Issued At: {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}"
         )
 
         signed = Account.sign_message(encode_defunct(text=message), self._pk)
@@ -74,7 +74,7 @@ class GnosisConnector(SyncConnector):
             "/api/v1/auth/challenge",
             json={
                 "message": message,
-                "signature": signed.signature.hex(),
+                "signature": "0x" + signed.signature.hex(),
                 "ttlInSeconds": 3600,
             },
         )
