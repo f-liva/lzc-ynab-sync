@@ -52,24 +52,34 @@ class GnosisConnector(SyncConnector):
         sig = "0x" + signed.signature.hex()
         payload = json.dumps({"message": msg, "signature": sig, "ttlInSeconds": 3600})
 
-        # 3. Challenge via curl
+        # 3. Challenge via curl (save cookies)
+        cj = "/tmp/gnosis_cookies.txt"
         r2 = subprocess.run(
-            ["curl", "-s", "-X", "POST", f"{GP_API}/api/v1/auth/challenge",
+            ["curl", "-s", "-w", "\n%{http_code}", "-X", "POST", f"{GP_API}/api/v1/auth/challenge",
              "-H", "Content-Type: application/json",
-             "-d", payload],
+             "-d", payload, "--cookie-jar", cj],
             capture_output=True, text=True, timeout=30,
         )
         if r2.returncode != 0:
             raise RuntimeError(f"Gnosis challenge curl failed: {r2.stderr[:500]}")
+        *body_parts, http_code = r2.stdout.strip().rsplit("\n", 1)
+        body = "\n".join(body_parts)
+        if http_code != "200":
+            raise RuntimeError(f"Gnosis challenge {http_code}: {body[:500]}")
         try:
-            data = json.loads(r2.stdout)
+            data = json.loads(body)
         except json.JSONDecodeError:
-            raise RuntimeError(f"Gnosis challenge non-JSON: {r2.stdout[:500]}")
-        if "token" not in data:
-            raise RuntimeError(f"Gnosis challenge {r2.stdout[:500]}")
+            raise RuntimeError(f"Gnosis challenge non-JSON: {body[:500]}")
         token = data["token"]
 
-        # 4. Transactions via curl
+        # Log what cookies were saved
+        try:
+            cj_content = open(cj).read()
+            logger.info("Challenge cookies: %s", cj_content[:500])
+        except Exception:
+            pass
+
+        # 4. Transactions via curl (with cookies)
         def _parse_txns(stdout: str) -> list[SyncTransaction] | None:
             try:
                 data = json.loads(stdout)
@@ -118,7 +128,9 @@ class GnosisConnector(SyncConnector):
         ]:
             logger.info("Fetching %s with token %s...%s", url, token[:12], token[-8:])
             r3 = subprocess.run(
-                ["curl", "-s", "-w", "\n%{http_code}", url, "-H", f"Authorization: Bearer {token}"],
+                ["curl", "-s", "-w", "\n%{http_code}", url,
+                 "-H", f"Authorization: Bearer {token}",
+                 "--cookie", cj],
                 capture_output=True, text=True, timeout=30,
             )
             if r3.returncode != 0:
