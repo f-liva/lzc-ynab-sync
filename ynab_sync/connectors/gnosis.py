@@ -1,8 +1,10 @@
+import json
 import logging
+import subprocess
+import urllib.request
 from datetime import datetime, timezone
 from decimal import Decimal
 
-import httpx
 from eth_account import Account
 from eth_account.messages import encode_defunct
 
@@ -23,86 +25,113 @@ class GnosisConnector(SyncConnector):
         return "gnosis"
 
     def authenticate(self) -> bool:
-        return True  # login happens inside fetch_transactions
+        return True
 
     def fetch_transactions(self, since: datetime) -> list[SyncTransaction]:
-        with httpx.Client(timeout=httpx.Timeout(30.0)) as cl:
-            # 1. Nonce
-            r = cl.get(f"{GP_API}/api/v1/auth/nonce")
-            if r.status_code != 200:
-                raise RuntimeError(f"Gnosis nonce {r.status_code}: {r.text[:500]}")
-            nonce = r.text.strip()
+        # 1. Nonce via curl
+        r = subprocess.run(
+            ["curl", "-s", f"{GP_API}/api/v1/auth/nonce"],
+            capture_output=True, text=True, timeout=30,
+        )
+        if r.returncode != 0 or r.stdout.strip() == "":
+            raise RuntimeError(f"Gnosis nonce failed: {r.stderr or r.stdout[:200]}")
+        nonce = r.stdout.strip()
 
-            # 2. SIWE message
-            msg = (
-                "app.gnosispay.com wants you to sign in with your Ethereum account:\n"
-                f"{self._safe_address}\n\n"
-                "Sign in to Gnosis Pay\n\n"
-                "URI: https://app.gnosispay.com/login\n"
-                "Version: 1\n"
-                "Chain ID: 100\n"
-                f"Nonce: {nonce}\n"
-                f"Issued At: {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}"
-            )
-            signed = Account.sign_message(encode_defunct(text=msg), self._pk)
+        # 2. Sign SIWE message
+        msg = (
+            "app.gnosispay.com wants you to sign in with your Ethereum account:\n"
+            f"{self._safe_address}\n\n"
+            "Sign in to Gnosis Pay\n\n"
+            "URI: https://app.gnosispay.com/login\n"
+            "Version: 1\n"
+            "Chain ID: 100\n"
+            f"Nonce: {nonce}\n"
+            f"Issued At: {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}"
+        )
+        signed = Account.sign_message(encode_defunct(text=msg), self._pk)
+        sig = "0x" + signed.signature.hex()
+        payload = json.dumps({"message": msg, "signature": sig, "ttlInSeconds": 3600})
 
-            # 3. Challenge
-            r2 = cl.post(
-                f"{GP_API}/api/v1/auth/challenge",
-                json={
-                    "message": msg,
-                    "signature": "0x" + signed.signature.hex(),
-                    "ttlInSeconds": 3600,
-                },
-            )
-            if r2.status_code != 200:
-                raise RuntimeError(f"Gnosis challenge {r2.status_code}: {r2.text[:500]}")
-            token = r2.json()["token"]
+        # 3. Challenge via curl
+        r2 = subprocess.run(
+            ["curl", "-s", "-X", "POST", f"{GP_API}/api/v1/auth/challenge",
+             "-H", "Content-Type: application/json",
+             "-d", payload],
+            capture_output=True, text=True, timeout=30,
+        )
+        if r2.returncode != 0:
+            raise RuntimeError(f"Gnosis challenge curl failed: {r2.stderr[:500]}")
+        try:
+            data = json.loads(r2.stdout)
+        except json.JSONDecodeError:
+            raise RuntimeError(f"Gnosis challenge non-JSON: {r2.stdout[:500]}")
+        if "token" not in data:
+            raise RuntimeError(f"Gnosis challenge {r2.stdout[:500]}")
+        token = data["token"]
 
-            # 4. Fetch transactions (same client, preserves cookies)
-            headers = {"Authorization": f"Bearer {token}"}
-
-            for url in [
-                f"{GP_API}/api/v1/cards/transactions?limit=1000",
-                f"{GP_API}/api/v1/transactions?limit=1000",
-            ]:
-                r3 = cl.get(url, headers=headers)
-                if r3.status_code != 200:
-                    logger.warning("%s returned %d, trying fallback", url, r3.status_code)
+        # 4. Transactions via curl
+        def _parse_txns(stdout: str) -> list[SyncTransaction] | None:
+            try:
+                data = json.loads(stdout)
+            except json.JSONDecodeError:
+                return None
+            if isinstance(data, dict):
+                if "error" in data:
+                    return None
+                entries = data.get("results", [])
+            elif isinstance(data, list):
+                entries = data
+            else:
+                return None
+            result = []
+            for event in entries:
+                if event.get("kind") == "Reversal":
                     continue
+                kind = event.get("kind", "")
+                date_str = event.get("createdAt", "")
+                parsed_date = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+                billing_amount = Decimal(event.get("billingAmount", "0"))
+                is_refund = kind == "Refund"
+                amount = billing_amount if not is_refund else -billing_amount
+                if amount > 0 and not is_refund:
+                    amount = -amount
+                merchant = event.get("merchant", {})
+                merchant_name = merchant.get("name", "Unknown")
+                city = merchant.get("city", "")
+                memo_parts = [f"Gnosis: {city}"] if city else ["Gnosis"]
+                memo_parts.append(f"thread:{event.get('threadId', '')}")
+                result.append(SyncTransaction(
+                    source_id=event.get("threadId", ""),
+                    date=parsed_date,
+                    amount=amount,
+                    payee=merchant_name,
+                    memo=" | ".join(memo_parts),
+                    currency=event.get("billingCurrency", {}).get("code", "EUR"),
+                    is_pending=event.get("isPending", False),
+                ))
+            return result
 
-                data = r3.json()
-                entries = data if isinstance(data, list) else data.get("results", [])
-                result = []
-                for event in entries:
-                    if event.get("kind") == "Reversal":
-                        continue
-                    kind = event.get("kind", "")
-                    date_str = event.get("createdAt", "")
-                    parsed_date = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
-                    billing_amount = Decimal(event.get("billingAmount", "0"))
-                    is_refund = kind == "Refund"
-                    amount = billing_amount if not is_refund else -billing_amount
-                    if amount > 0 and not is_refund:
-                        amount = -amount
-                    merchant = event.get("merchant", {})
-                    merchant_name = merchant.get("name", "Unknown")
-                    city = merchant.get("city", "")
-                    memo_parts = [f"Gnosis: {city}"] if city else ["Gnosis"]
-                    memo_parts.append(f"thread:{event.get('threadId', '')}")
-                    result.append(SyncTransaction(
-                        source_id=event.get("threadId", ""),
-                        date=parsed_date,
-                        amount=amount,
-                        payee=merchant_name,
-                        memo=" | ".join(memo_parts),
-                        currency=event.get("billingCurrency", {}).get("code", "EUR"),
-                        is_pending=event.get("isPending", False),
-                    ))
-                logger.info("Gnosis: fetched %d transactions since %s", len(result), since)
-                return result
+        last_err = ""
+        for url in [
+            f"{GP_API}/api/v1/cards/transactions?limit=1000",
+            f"{GP_API}/api/v1/transactions?limit=1000",
+        ]:
+            r3 = subprocess.run(
+                ["curl", "-s", url, "-H", f"Authorization: Bearer {token}", "--cookie-jar", "/dev/null"],
+                capture_output=True, text=True, timeout=30,
+            )
+            if r3.returncode != 0:
+                last_err = f"curl {url} failed: {r3.stderr[:200]}"
+                logger.warning(last_err)
+                continue
+            parsed = _parse_txns(r3.stdout)
+            if parsed is not None:
+                logger.info("Gnosis: fetched %d transactions since %s", len(parsed), since)
+                return parsed
+            last_err = f"curl {url} returned: {r3.stdout[:300]}"
+            logger.warning(last_err)
 
-            raise RuntimeError(f"Gnosis API {r3.status_code} {r3.url.path}: {r3.text[:1000]}")
+        raise RuntimeError(f"Gnosis transactions failed: {last_err}")
 
     def close(self):
         pass
