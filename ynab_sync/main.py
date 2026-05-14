@@ -25,6 +25,7 @@ def _sync_job(db_path: str):
     try:
         run_sync(connector, ynab, db_path)
     finally:
+        connector.close()
         ynab.close()
 
 

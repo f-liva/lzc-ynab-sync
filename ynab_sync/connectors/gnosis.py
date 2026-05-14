@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from curl_cffi import requests as curl_requests
+import httpx
 from eth_account import Account
 from eth_account.messages import encode_defunct
 
@@ -15,7 +15,6 @@ logger = logging.getLogger(__name__)
 
 SIWE_DOMAIN = "app.gnosispay.com"
 GP_API = "https://api.gnosispay.com"
-BROWSER = "chrome120"
 
 
 class GnosisConnector(SyncConnector):
@@ -29,12 +28,12 @@ class GnosisConnector(SyncConnector):
         self._safe_address = safe_address.lower()
         self._jwt_cache = Path(jwt_cache)
         self._jwt: str | None = None
-        self._headers = {
+        self._client = httpx.Client(headers={
             "Origin": "https://app.gnosispay.com",
             "Referer": "https://app.gnosispay.com/",
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "en-US,en;q=0.9",
-        }
+        })
 
     @property
     def name(self) -> str:
@@ -55,18 +54,18 @@ class GnosisConnector(SyncConnector):
         self._jwt_cache.parent.mkdir(parents=True, exist_ok=True)
         self._jwt_cache.write_text(json.dumps({
             "token": token,
-            "expires_at": time.time() + ttl - 300,  # 5min buffer
+            "expires_at": time.time() + ttl - 300,
         }))
 
+    def _raise_with_body(self, resp: httpx.Response):
+        body = resp.text[:1000]
+        raise RuntimeError(f"Gnosis API {resp.status_code} {resp.url.path}: {body}")
+
     def _siwe_login(self) -> str:
-        nonce_resp = curl_requests.get(
-            f"{GP_API}/api/v1/auth/nonce",
-            headers=self._headers,
-            impersonate=BROWSER,
-        )
+        nonce_resp = self._client.get(f"{GP_API}/api/v1/auth/nonce")
         if nonce_resp.status_code != 200:
             logger.error("Gnosis nonce failed: %d %s", nonce_resp.status_code, nonce_resp.text[:500])
-        nonce_resp.raise_for_status()
+            self._raise_with_body(nonce_resp)
         nonce = nonce_resp.text.strip()
 
         message = (
@@ -82,19 +81,17 @@ class GnosisConnector(SyncConnector):
 
         signed = Account.sign_message(encode_defunct(text=message), self._pk)
 
-        challenge_resp = curl_requests.post(
+        challenge_resp = self._client.post(
             f"{GP_API}/api/v1/auth/challenge",
             json={
                 "message": message,
                 "signature": "0x" + signed.signature.hex(),
                 "ttlInSeconds": 3600,
             },
-            headers=self._headers,
-            impersonate=BROWSER,
         )
         if challenge_resp.status_code != 200:
             logger.error("Gnosis challenge failed: %d %s", challenge_resp.status_code, challenge_resp.text[:500])
-        challenge_resp.raise_for_status()
+            self._raise_with_body(challenge_resp)
         token = challenge_resp.json()["token"]
         self._save_jwt(token, 3600)
         logger.info("Gnosis SIWE auth successful")
@@ -111,7 +108,7 @@ class GnosisConnector(SyncConnector):
             return True
         except Exception as e:
             logger.error("Gnosis auth failed: %s", e)
-            raise  # re-raise so caller gets the real error
+            raise
 
     def fetch_transactions(self, since: datetime) -> list[SyncTransaction]:
         if not self._jwt:
@@ -124,23 +121,21 @@ class GnosisConnector(SyncConnector):
 
         result: list[SyncTransaction] = []
         while True:
-            auth_headers = {**self._headers, "Authorization": f"Bearer {self._jwt}"}
-            resp = curl_requests.get(
+            resp = self._client.get(
                 f"{GP_API}/api/v1/cards/transactions",
                 params=params,
-                headers=auth_headers,
-                impersonate=BROWSER,
+                headers={"Authorization": f"Bearer {self._jwt}"},
             )
             if resp.status_code == 401:
+                logger.warning("Token expired, re-authenticating...")
                 self._jwt = self._siwe_login()
-                auth_headers = {**self._headers, "Authorization": f"Bearer {self._jwt}"}
-                resp = curl_requests.get(
+                resp = self._client.get(
                     f"{GP_API}/api/v1/cards/transactions",
                     params=params,
-                    headers=auth_headers,
-                    impersonate=BROWSER,
+                    headers={"Authorization": f"Bearer {self._jwt}"},
                 )
-            resp.raise_for_status()
+            if resp.status_code != 200:
+                self._raise_with_body(resp)
             data = resp.json()
             for event in data.get("results", []):
                 kind = event.get("kind")
@@ -173,3 +168,6 @@ class GnosisConnector(SyncConnector):
 
         logger.info("Gnosis: fetched %d transactions since %s", len(result), since)
         return result
+
+    def close(self):
+        self._client.close()

@@ -7,9 +7,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml .
-RUN pip install --no-cache-dir .
-
 COPY ynab_sync/ ynab_sync/
+
+RUN pip install --no-cache-dir .
 
 RUN mkdir -p /data
 

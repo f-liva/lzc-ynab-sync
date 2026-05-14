@@ -132,10 +132,10 @@ def run_sync(
         )
 
     except Exception as e:
-        logger.error("Sync failed: %s", e)
+        logger.error("Sync failed", exc_info=True)
         with SASession(engine) as session:
             le = session.query(SyncLog).filter_by(id=log_id).first()
             le.status = "error"
             le.finished_at = datetime.utcnow().isoformat()
-            le.error_detail = str(e)
+            le.error_detail = f"{type(e).__name__}: {e}"
             session.commit()

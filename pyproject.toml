@@ -10,7 +10,7 @@ dependencies = [
     "eth-account>=0.13",
     "sqlalchemy>=2.0",
     "pydantic>=2.0",
-    "curl-cffi>=0.15",
+
 ]
 
 [project.optional-dependencies]
