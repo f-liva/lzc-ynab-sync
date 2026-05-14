@@ -64,6 +64,8 @@ class GnosisConnector(SyncConnector):
             headers=self._headers,
             impersonate=BROWSER,
         )
+        if nonce_resp.status_code != 200:
+            logger.error("Gnosis nonce failed: %d %s", nonce_resp.status_code, nonce_resp.text[:500])
         nonce_resp.raise_for_status()
         nonce = nonce_resp.text.strip()
 
@@ -90,6 +92,8 @@ class GnosisConnector(SyncConnector):
             headers=self._headers,
             impersonate=BROWSER,
         )
+        if challenge_resp.status_code != 200:
+            logger.error("Gnosis challenge failed: %d %s", challenge_resp.status_code, challenge_resp.text[:500])
         challenge_resp.raise_for_status()
         token = challenge_resp.json()["jwt"]
         self._save_jwt(token, 3600)
