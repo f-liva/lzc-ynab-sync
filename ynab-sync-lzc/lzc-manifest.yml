@@ -5,7 +5,7 @@ application:
 
 services:
   ynab-sync:
-    image: docker.io/fliva/lzc-ynab-sync:1.0.6
+    image: docker.io/fliva/lzc-ynab-sync:1.0.7
     binds:
       - /lzcapp/var/data:/data
     environment:
