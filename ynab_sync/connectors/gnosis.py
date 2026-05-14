@@ -116,19 +116,27 @@ class GnosisConnector(SyncConnector):
             f"{GP_API}/api/v1/cards/transactions?limit=1000",
             f"{GP_API}/api/v1/transactions?limit=1000",
         ]:
+            logger.info("Fetching %s with token %s...%s", url, token[:12], token[-8:])
             r3 = subprocess.run(
-                ["curl", "-s", url, "-H", f"Authorization: Bearer {token}", "--cookie-jar", "/dev/null"],
+                ["curl", "-s", "-w", "\n%{http_code}", url, "-H", f"Authorization: Bearer {token}"],
                 capture_output=True, text=True, timeout=30,
             )
             if r3.returncode != 0:
                 last_err = f"curl {url} failed: {r3.stderr[:200]}"
                 logger.warning(last_err)
                 continue
-            parsed = _parse_txns(r3.stdout)
-            if parsed is not None:
-                logger.info("Gnosis: fetched %d transactions since %s", len(parsed), since)
-                return parsed
-            last_err = f"curl {url} returned: {r3.stdout[:300]}"
+            # Split on last newline to separate body from status code
+            *body_parts, http_code = r3.stdout.strip().rsplit("\n", 1)
+            body = "\n".join(body_parts)
+            logger.info("HTTP %s from %s: body=%s", http_code, url, body[:200])
+            if http_code == "200":
+                parsed = _parse_txns(body)
+                if parsed is not None:
+                    logger.info("Gnosis: fetched %d transactions since %s", len(parsed), since)
+                    return parsed
+                last_err = f"parse failed: {body[:300]}"
+            else:
+                last_err = f"HTTP {http_code}: {body[:300]}"
             logger.warning(last_err)
 
         raise RuntimeError(f"Gnosis transactions failed: {last_err}")
