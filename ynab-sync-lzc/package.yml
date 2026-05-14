@@ -1,5 +1,5 @@
 package: cloud.lazycat.app.ynab-sync
-version: 1.0.9
+version: 1.0.10
 name: YNAB Sync
 description: Sync external payment transactions to YNAB
 author: Federico Liva
