@@ -28,7 +28,14 @@ class GnosisConnector(SyncConnector):
         self._safe_address = safe_address.lower()
         self._jwt_cache = Path(jwt_cache)
         self._jwt: str | None = None
-        self._client = httpx.Client(base_url=GP_API)
+        self._client = httpx.Client(
+            base_url=GP_API,
+            headers={
+                "Origin": "https://app.gnosispay.com",
+                "Referer": "https://app.gnosispay.com/",
+                "User-Agent": "Mozilla/5.0",
+            },
+        )
 
     @property
     def name(self) -> str:
