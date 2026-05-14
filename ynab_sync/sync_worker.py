@@ -33,9 +33,7 @@ def run_sync(
         log_id = log_entry.id
 
     try:
-        if not connector.authenticate():
-            raise RuntimeError("Connector authentication failed")
-
+        connector.authenticate()
         txns = connector.fetch_transactions(last_sync)
 
         created = 0

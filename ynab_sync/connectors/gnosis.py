@@ -95,7 +95,7 @@ class GnosisConnector(SyncConnector):
             return True
         except Exception as e:
             logger.error("Gnosis auth failed: %s", e)
-            return False
+            raise  # re-raise so caller gets the real error
 
     def fetch_transactions(self, since: datetime) -> list[SyncTransaction]:
         if not self._jwt:
