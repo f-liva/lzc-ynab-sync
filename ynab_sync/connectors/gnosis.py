@@ -10,7 +10,6 @@ from .base import SyncConnector, SyncTransaction
 
 logger = logging.getLogger(__name__)
 
-SIWE_DOMAIN = "app.gnosispay.com"
 GP_API = "https://api.gnosispay.com"
 
 
@@ -18,72 +17,61 @@ class GnosisConnector(SyncConnector):
     def __init__(self, private_key: str, safe_address: str):
         self._pk = private_key
         self._safe_address = safe_address.lower()
-        self._jwt: str | None = None
-        self._client = httpx.Client()
 
     @property
     def name(self) -> str:
         return "gnosis"
 
-    def _raise_with_body(self, resp: httpx.Response):
-        raise RuntimeError(f"Gnosis API {resp.status_code} {resp.url.path}: {resp.text[:1000]}")
-
-    def _siwe_login(self) -> str:
-        nonce_resp = self._client.get(f"{GP_API}/api/v1/auth/nonce")
-        if nonce_resp.status_code != 200:
-            self._raise_with_body(nonce_resp)
-        nonce = nonce_resp.text.strip()
-
-        message = (
-            f"{SIWE_DOMAIN} wants you to sign in with your Ethereum account:\n"
-            f"{self._safe_address}\n\n"
-            f"Sign in to Gnosis Pay\n\n"
-            f"URI: https://{SIWE_DOMAIN}/login\n"
-            f"Version: 1\n"
-            f"Chain ID: 100\n"
-            f"Nonce: {nonce}\n"
-            f"Issued At: {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}"
-        )
-
-        signed = Account.sign_message(encode_defunct(text=message), self._pk)
-
-        challenge_resp = self._client.post(
-            f"{GP_API}/api/v1/auth/challenge",
-            json={
-                "message": message,
-                "signature": "0x" + signed.signature.hex(),
-                "ttlInSeconds": 3600,
-            },
-        )
-        if challenge_resp.status_code != 200:
-            self._raise_with_body(challenge_resp)
-
-        token = challenge_resp.json()["token"]
-        logger.info("Gnosis SIWE auth successful")
-        return token
-
     def authenticate(self) -> bool:
-        try:
-            self._jwt = self._siwe_login()
-            return True
-        except Exception as e:
-            logger.error("Gnosis auth failed: %s", e)
-            raise
+        return True  # login happens inside fetch_transactions
 
     def fetch_transactions(self, since: datetime) -> list[SyncTransaction]:
-        if not self._jwt:
-            self.authenticate()
+        with httpx.Client(timeout=httpx.Timeout(30.0)) as cl:
+            # 1. Nonce
+            r = cl.get(f"{GP_API}/api/v1/auth/nonce")
+            if r.status_code != 200:
+                raise RuntimeError(f"Gnosis nonce {r.status_code}: {r.text[:500]}")
+            nonce = r.text.strip()
 
-        for url in [
-            f"{GP_API}/api/v1/cards/transactions",
-            f"{GP_API}/api/v1/transactions",
-        ]:
-            resp = self._client.get(
-                url, params={"limit": 1000},
-                headers={"Authorization": f"Bearer {self._jwt}"},
+            # 2. SIWE message
+            msg = (
+                "app.gnosispay.com wants you to sign in with your Ethereum account:\n"
+                f"{self._safe_address}\n\n"
+                "Sign in to Gnosis Pay\n\n"
+                "URI: https://app.gnosispay.com/login\n"
+                "Version: 1\n"
+                "Chain ID: 100\n"
+                f"Nonce: {nonce}\n"
+                f"Issued At: {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}"
             )
-            if resp.status_code == 200:
-                data = resp.json()
+            signed = Account.sign_message(encode_defunct(text=msg), self._pk)
+
+            # 3. Challenge
+            r2 = cl.post(
+                f"{GP_API}/api/v1/auth/challenge",
+                json={
+                    "message": msg,
+                    "signature": "0x" + signed.signature.hex(),
+                    "ttlInSeconds": 3600,
+                },
+            )
+            if r2.status_code != 200:
+                raise RuntimeError(f"Gnosis challenge {r2.status_code}: {r2.text[:500]}")
+            token = r2.json()["token"]
+
+            # 4. Fetch transactions (same client, preserves cookies)
+            headers = {"Authorization": f"Bearer {token}"}
+
+            for url in [
+                f"{GP_API}/api/v1/cards/transactions?limit=1000",
+                f"{GP_API}/api/v1/transactions?limit=1000",
+            ]:
+                r3 = cl.get(url, headers=headers)
+                if r3.status_code != 200:
+                    logger.warning("%s returned %d, trying fallback", url, r3.status_code)
+                    continue
+
+                data = r3.json()
                 entries = data if isinstance(data, list) else data.get("results", [])
                 result = []
                 for event in entries:
@@ -114,9 +102,7 @@ class GnosisConnector(SyncConnector):
                 logger.info("Gnosis: fetched %d transactions since %s", len(result), since)
                 return result
 
-            logger.warning("%s returned %d, trying fallback", url, resp.status_code)
-
-        self._raise_with_body(resp)
+            raise RuntimeError(f"Gnosis API {r3.status_code} {r3.url.path}: {r3.text[:1000]}")
 
     def close(self):
-        self._client.close()
+        pass
