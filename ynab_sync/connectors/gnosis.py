@@ -95,7 +95,7 @@ class GnosisConnector(SyncConnector):
         if challenge_resp.status_code != 200:
             logger.error("Gnosis challenge failed: %d %s", challenge_resp.status_code, challenge_resp.text[:500])
         challenge_resp.raise_for_status()
-        token = challenge_resp.json()["jwt"]
+        token = challenge_resp.json()["token"]
         self._save_jwt(token, 3600)
         logger.info("Gnosis SIWE auth successful")
         return token
