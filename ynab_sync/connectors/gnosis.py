@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-import httpx
+from curl_cffi import requests as curl_requests
 from eth_account import Account
 from eth_account.messages import encode_defunct
 
@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 SIWE_DOMAIN = "app.gnosispay.com"
 GP_API = "https://api.gnosispay.com"
+BROWSER = "chrome120"
 
 
 class GnosisConnector(SyncConnector):
@@ -28,14 +29,12 @@ class GnosisConnector(SyncConnector):
         self._safe_address = safe_address.lower()
         self._jwt_cache = Path(jwt_cache)
         self._jwt: str | None = None
-        self._client = httpx.Client(
-            base_url=GP_API,
-            headers={
-                "Origin": "https://app.gnosispay.com",
-                "Referer": "https://app.gnosispay.com/",
-                "User-Agent": "Mozilla/5.0",
-            },
-        )
+        self._headers = {
+            "Origin": "https://app.gnosispay.com",
+            "Referer": "https://app.gnosispay.com/",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
 
     @property
     def name(self) -> str:
@@ -60,7 +59,11 @@ class GnosisConnector(SyncConnector):
         }))
 
     def _siwe_login(self) -> str:
-        nonce_resp = self._client.get("/api/v1/auth/nonce")
+        nonce_resp = curl_requests.get(
+            f"{GP_API}/api/v1/auth/nonce",
+            headers=self._headers,
+            impersonate=BROWSER,
+        )
         nonce_resp.raise_for_status()
         nonce = nonce_resp.text.strip()
 
@@ -77,13 +80,15 @@ class GnosisConnector(SyncConnector):
 
         signed = Account.sign_message(encode_defunct(text=message), self._pk)
 
-        challenge_resp = self._client.post(
-            "/api/v1/auth/challenge",
+        challenge_resp = curl_requests.post(
+            f"{GP_API}/api/v1/auth/challenge",
             json={
                 "message": message,
                 "signature": "0x" + signed.signature.hex(),
                 "ttlInSeconds": 3600,
             },
+            headers=self._headers,
+            impersonate=BROWSER,
         )
         challenge_resp.raise_for_status()
         token = challenge_resp.json()["jwt"]
@@ -115,17 +120,21 @@ class GnosisConnector(SyncConnector):
 
         result: list[SyncTransaction] = []
         while True:
-            resp = self._client.get(
-                "/api/v1/cards/transactions",
+            auth_headers = {**self._headers, "Authorization": f"Bearer {self._jwt}"}
+            resp = curl_requests.get(
+                f"{GP_API}/api/v1/cards/transactions",
                 params=params,
-                headers={"Authorization": f"Bearer {self._jwt}"},
+                headers=auth_headers,
+                impersonate=BROWSER,
             )
             if resp.status_code == 401:
                 self._jwt = self._siwe_login()
-                resp = self._client.get(
-                    "/api/v1/cards/transactions",
+                auth_headers = {**self._headers, "Authorization": f"Bearer {self._jwt}"}
+                resp = curl_requests.get(
+                    f"{GP_API}/api/v1/cards/transactions",
                     params=params,
-                    headers={"Authorization": f"Bearer {self._jwt}"},
+                    headers=auth_headers,
+                    impersonate=BROWSER,
                 )
             resp.raise_for_status()
             data = resp.json()
