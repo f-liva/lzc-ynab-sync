@@ -24,6 +24,8 @@ def _sync_job(db_path: str):
     ynab = YNABClient(api_key, budget_id, account_name)
     try:
         run_sync(connector, ynab, db_path)
+    except Exception:
+        logger.error("Sync failed", exc_info=True)
     finally:
         connector.close()
         ynab.close()
@@ -42,6 +44,10 @@ def main():
     os.makedirs(os.path.dirname(db_path) if "/" in db_path else ".", exist_ok=True)
     init_db(db_path)
 
+    # First sync in MAIN thread before anything else
+    logger.info("Running initial sync in main thread...")
+    _sync_job(db_path)
+
     scheduler = BackgroundScheduler()
     scheduler.add_job(
         _sync_job,
@@ -53,9 +59,6 @@ def main():
     )
     scheduler.start()
     logger.info("Scheduler started: syncing every %d minutes", interval)
-
-    # Run first sync immediately
-    threading.Thread(target=_sync_job, args=[db_path], daemon=True).start()
 
     app = create_app(db_path)
     app.run(host="0.0.0.0", port=port)

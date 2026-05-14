@@ -10,6 +10,8 @@ from sqlalchemy.orm import Session as SASession
 
 from .connectors.gnosis import GnosisConnector
 from .models import SyncLog
+from .sync_worker import run_sync
+from .ynab_client import YNABClient
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,35 @@ def create_app(db_path: str) -> Flask:
             return Response("OK", status=200)
         except Exception:
             return Response("DB error", status=500)
+
+    @app.route("/sync")
+    def trigger_sync():
+        """Manually trigger a sync and return the last log entry."""
+        try:
+            pk = os.environ["YNAB_SYNC_GNOSIS_PK"]
+            address = os.environ["YNAB_SYNC_GNOSIS_ADDRESS"]
+            api_key = os.environ["YNAB_SYNC_API_KEY"]
+            budget_id = os.environ["YNAB_SYNC_BUDGET_ID"]
+            account_name = os.environ.get("YNAB_SYNC_ACCOUNT_NAME", "Gnosis")
+
+            connector = GnosisConnector(pk, address)
+            ynab = YNABClient(api_key, budget_id, account_name)
+            try:
+                run_sync(connector, ynab, db_path)
+            finally:
+                connector.close()
+                ynab.close()
+        except Exception as e:
+            logger.error("Manual sync failed", exc_info=True)
+            return jsonify({"error": f"{type(e).__name__}: {e}"}), 500
+
+        # Return the last sync log
+        engine = create_engine(f"sqlite:///{db_path}")
+        with SASession(engine) as session:
+            last = session.query(SyncLog).order_by(SyncLog.id.desc()).first()
+            if last:
+                return jsonify(last.to_dict())
+            return jsonify({"status": "no logs"})
 
     @app.route("/debug")
     def debug():
