@@ -1,9 +1,14 @@
+import json
 import logging
+import os
+import base64
 
-from flask import Flask, render_template, Response
+import httpx
+from flask import Flask, render_template, Response, jsonify
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session as SASession
 
+from .connectors.gnosis import GnosisConnector
 from .models import SyncLog
 
 logger = logging.getLogger(__name__)
@@ -34,5 +39,60 @@ def create_app(db_path: str) -> Flask:
             return Response("OK", status=200)
         except Exception:
             return Response("DB error", status=500)
+
+    @app.route("/debug")
+    def debug():
+        results = {}
+
+        # 1. DNS resolution
+        try:
+            import socket
+            ip = socket.getaddrinfo("api.gnosispay.com", 443)[0][4][0]
+            results["dns"] = f"api.gnosispay.com -> {ip}"
+        except Exception as e:
+            results["dns"] = f"DNS failed: {e}"
+
+        # 2. Direct HTTP check
+        try:
+            r = httpx.get("https://api.gnosispay.com/health", timeout=10)
+            results["health"] = f"status={r.status_code}"
+        except Exception as e:
+            results["health"] = f"health failed: {e}"
+
+        # 3. Auth test
+        pk = os.environ.get("YNAB_SYNC_GNOSIS_PK", "<not set>")[:8] + "..."
+        addr = os.environ.get("YNAB_SYNC_GNOSIS_ADDRESS", "<not set>")
+        results["env"] = f"address={addr}"
+
+        try:
+            with httpx.Client() as client:
+                r = client.get("https://api.gnosispay.com/api/v1/auth/nonce", timeout=10)
+                results["nonce"] = f"status={r.status_code} body={r.text[:50]}"
+
+                if r.status_code == 200:
+                    from eth_account.messages import encode_defunct
+                    from eth_account import Account
+                    from datetime import datetime, timezone
+
+                    nonce = r.text.strip()
+                    msg = f"app.gnosispay.com wants you to sign in with your Ethereum account:\n{addr}\n\nSign in to Gnosis Pay\n\nURI: https://app.gnosispay.com/login\nVersion: 1\nChain ID: 100\nNonce: {nonce}\nIssued At: {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}"
+                    signed = Account.sign_message(encode_defunct(text=msg), os.environ["YNAB_SYNC_GNOSIS_PK"])
+
+                    r2 = client.post("https://api.gnosispay.com/api/v1/auth/challenge", json={"message": msg, "signature": "0x" + signed.signature.hex(), "ttlInSeconds": 3600}, timeout=10)
+                    results["challenge"] = f"status={r2.status_code} body={r2.text[:100]}"
+
+                    if r2.status_code == 200:
+                        token = r2.json()["token"]
+                        payload_b64 = token.split(".")[1]
+                        payload_b64 += "=" * (4 - len(payload_b64) % 4)
+                        payload = json.loads(base64.b64decode(payload_b64))
+                        results["jwt"] = f"userId={payload.get('userId')} signer={payload.get('signerAddress')}"
+
+                        r3 = client.get("https://api.gnosispay.com/api/v1/transactions", params={"limit": 3}, headers={"Authorization": f"Bearer {token}"}, timeout=10)
+                        results["transactions"] = f"status={r3.status_code} body={r3.text[:200]}"
+        except Exception as e:
+            results["error"] = str(e)
+
+        return jsonify(results)
 
     return app
